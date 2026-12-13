@@ -27,17 +27,40 @@ type BadgeOptions struct {
 	RankSuffix   string // default: "of the day"
 }
 
-// EscapeXML escapes special XML characters so arbitrary brand names or labels
-// can never break SVG markup or inject tags/attributes.
+func isValidXML10Char(r rune) bool {
+	return r == 0x09 || r == 0x0A || r == 0x0D ||
+		(r >= 0x20 && r <= 0xD7FF) ||
+		(r >= 0xE000 && r <= 0xFFFD) ||
+		(r >= 0x10000 && r <= 0x10FFFF)
+}
+
+// EscapeXML normalizes invalid UTF-8, removes prohibited XML 1.0 control
+// characters, and escapes special XML metacharacters so arbitrary brand names
+// or labels always produce well-formed SVG markup.
 func EscapeXML(s string) string {
-	r := strings.NewReplacer(
-		"&", "&amp;",
-		"<", "&lt;",
-		">", "&gt;",
-		`"`, "&quot;",
-		"'", "&apos;",
-	)
-	return r.Replace(s)
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if !isValidXML10Char(r) {
+			continue
+		}
+		switch r {
+		case '&':
+			b.WriteString("&amp;")
+		case '<':
+			b.WriteString("&lt;")
+		case '>':
+			b.WriteString("&gt;")
+		case '"':
+			b.WriteString("&quot;")
+		case '\'':
+			b.WriteString("&apos;")
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // RenderBadgeSVG renders a 200x54 embeddable SVG score badge with XML escaping,
@@ -220,7 +243,12 @@ func BadgeHTTPHandler(lookup BadgeLookupFn, cacheControl string) http.Handler {
 			theme = "light"
 		}
 		opts, found, err := lookup(r.Context(), slug, theme)
-		if err != nil || !found {
+		if err != nil {
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if !found {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
@@ -253,7 +281,13 @@ func LaravelBadgeHandler(lookup BadgeLookupFn, cacheControl string) web.Handler 
 			theme = "light"
 		}
 		opts, found, err := lookup(r.Context(), slug, theme)
-		if err != nil || !found {
+		if err != nil {
+			return &web.Response{
+				Status: http.StatusServiceUnavailable,
+				Header: http.Header{"Cache-Control": []string{"no-store"}},
+			}
+		}
+		if !found {
 			return web.NoContent().WithStatus(http.StatusNotFound)
 		}
 		if opts.Theme == "" {

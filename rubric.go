@@ -60,11 +60,40 @@ func JudgeTotal(out JudgeOutput) float64 {
 	return JudgeTotalWithCriteria(out, DefaultCriteria)
 }
 
+func validateCriteria(criteria []CriterionDef) error {
+	if len(criteria) == 0 {
+		return errors.New("aijudge: criteria must not be empty")
+	}
+	seen := make(map[string]struct{}, len(criteria))
+	var totalWeight float64
+	for _, c := range criteria {
+		key := strings.TrimSpace(c.Key)
+		if key == "" {
+			return errors.New("aijudge: criterion key must not be empty")
+		}
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("aijudge: duplicate criterion key %q", key)
+		}
+		seen[key] = struct{}{}
+		if math.IsNaN(c.Weight) || math.IsInf(c.Weight, 0) || c.Weight < 0 {
+			return fmt.Errorf("aijudge: invalid weight for criterion %q", key)
+		}
+		totalWeight += c.Weight
+	}
+	if math.IsNaN(totalWeight) || math.IsInf(totalWeight, 0) || totalWeight <= 0 {
+		return errors.New("aijudge: total criterion weight must be positive and finite")
+	}
+	return nil
+}
+
 // JudgeTotalWithCriteria computes one judge's weighted 0..100 score (rounded to
 // one decimal) across custom criteria.
 func JudgeTotalWithCriteria(out JudgeOutput, criteria []CriterionDef) float64 {
 	if len(criteria) == 0 {
 		criteria = DefaultCriteria
+	}
+	if err := validateCriteria(criteria); err != nil {
+		return 0
 	}
 	var sum, totalWeight float64
 	for _, c := range criteria {
@@ -87,6 +116,9 @@ func ValidateJudgeOutput(out *JudgeOutput, criteria []CriterionDef) error {
 	if len(criteria) == 0 {
 		criteria = DefaultCriteria
 	}
+	if err := validateCriteria(criteria); err != nil {
+		return err
+	}
 	for _, c := range criteria {
 		s, ok := out.Scores[c.Key]
 		if !ok || math.IsNaN(s.Score) || math.IsInf(s.Score, 0) || s.Score < 1 || s.Score > 10 {
@@ -96,10 +128,10 @@ func ValidateJudgeOutput(out *JudgeOutput, criteria []CriterionDef) error {
 	if strings.TrimSpace(out.Verdict) == "" {
 		return errors.New("aijudge: judge output missing verdict")
 	}
-	if math.IsNaN(out.Confidence) || out.Confidence < 0 {
+	if math.IsNaN(out.Confidence) || math.IsInf(out.Confidence, -1) || out.Confidence < 0 {
 		out.Confidence = 0
 	}
-	if out.Confidence > 1 {
+	if math.IsInf(out.Confidence, 1) || out.Confidence > 1 {
 		out.Confidence = 1
 	}
 	return nil
@@ -121,10 +153,10 @@ func (o AggregateOptions) normalized() AggregateOptions {
 	if out.Quorum <= 0 {
 		out.Quorum = DefaultQuorum
 	}
-	if out.SplitThreshold <= 0 {
+	if math.IsNaN(out.SplitThreshold) || math.IsInf(out.SplitThreshold, 0) || out.SplitThreshold <= 0 {
 		out.SplitThreshold = DefaultSplitThreshold
 	}
-	if out.MeasuredWeight <= 0 || out.MeasuredWeight > 1 {
+	if math.IsNaN(out.MeasuredWeight) || math.IsInf(out.MeasuredWeight, 0) || out.MeasuredWeight <= 0 || out.MeasuredWeight > 1 {
 		out.MeasuredWeight = DefaultMeasuredWeight
 	}
 	return out
@@ -147,11 +179,45 @@ func Aggregate(votes []JudgeVote, measured map[string]float64) AggregateResult {
 // AggregateWithOptions performs multi-judge consensus aggregation with custom options.
 func AggregateWithOptions(votes []JudgeVote, measured map[string]float64, opts AggregateOptions) AggregateResult {
 	cfg := opts.normalized()
-	if len(votes) < cfg.Quorum {
-		return AggregateResult{OK: false, ValidJudges: len(votes)}
+	if err := validateCriteria(cfg.Criteria); err != nil {
+		return AggregateResult{OK: false}
 	}
-	sortedVotes := make([]JudgeVote, len(votes))
-	copy(sortedVotes, votes)
+
+	// Count judge key occurrences so duplicate identities are rejected rather
+	// than arbitrarily picking one conflicting entry.
+	keyCounts := make(map[string]int, len(votes))
+	for _, v := range votes {
+		key := strings.TrimSpace(v.Judge)
+		if key != "" {
+			keyCounts[key]++
+		}
+	}
+	hasDuplicates := false
+	for _, count := range keyCounts {
+		if count > 1 {
+			hasDuplicates = true
+			break
+		}
+	}
+
+	sortedVotes := make([]JudgeVote, 0, len(votes))
+	for _, v := range votes {
+		key := strings.TrimSpace(v.Judge)
+		if key == "" || keyCounts[key] > 1 {
+			continue
+		}
+		outCopy := v.Output
+		if err := ValidateJudgeOutput(&outCopy, cfg.Criteria); err != nil {
+			continue
+		}
+		sortedVotes = append(sortedVotes, JudgeVote{
+			Judge:  key,
+			Output: outCopy,
+		})
+	}
+	if hasDuplicates || len(sortedVotes) < cfg.Quorum {
+		return AggregateResult{OK: false, ValidJudges: len(sortedVotes)}
+	}
 	sort.Slice(sortedVotes, func(i, j int) bool {
 		return sortedVotes[i].Judge < sortedVotes[j].Judge
 	})
@@ -186,7 +252,7 @@ func AggregateWithOptions(votes []JudgeVote, measured map[string]float64, opts A
 		finalScore := jScore
 		var measuredPtr *float64
 		if c.Measured && measured != nil {
-			if mVal, ok := measured[c.Key]; ok && !math.IsNaN(mVal) && !math.IsInf(mVal, 0) {
+			if mVal, ok := measured[c.Key]; ok && !math.IsNaN(mVal) && !math.IsInf(mVal, 0) && mVal >= 1 && mVal <= 10 {
 				mv := round1(mVal)
 				measuredPtr = &mv
 				finalScore = round1(cfg.MeasuredWeight*mv + (1-cfg.MeasuredWeight)*jScore)
@@ -290,9 +356,9 @@ func RepresentativeVerdict(sc *Scorecard) *string {
 		return nil
 	}
 	best := sc.Judges[0]
-	bestDiff := math.Abs(best.Total - sc.Total)
+	bestDiff := math.Abs(math.Round(best.Total*10) - math.Round(sc.Total*10))
 	for _, j := range sc.Judges[1:] {
-		diff := math.Abs(j.Total - sc.Total)
+		diff := math.Abs(math.Round(j.Total*10) - math.Round(sc.Total*10))
 		if diff < bestDiff || (diff == bestDiff && j.Judge < best.Judge) {
 			best = j
 			bestDiff = diff

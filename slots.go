@@ -307,6 +307,7 @@ type MemorySlotStore struct {
 	mu          sync.Mutex
 	slotsPerDay int
 	abuse       AbusePolicy
+	nowFn       func() time.Time
 	days        map[string]*memDay
 	res         map[string]*memReservation
 }
@@ -324,18 +325,84 @@ func NewMemorySlotStore(slotsPerDay int, abuse AbusePolicy) *MemorySlotStore {
 	}
 }
 
-func (s *MemorySlotStore) Reserve(_ context.Context, req SlotReservationRequest) (SlotReservation, error) {
-	now := req.Now
-	if now.IsZero() {
-		now = time.Now().UTC()
-	} else {
-		now = now.UTC()
+// SetClock overrides the clock used when methods receive a zero time.Time.
+func (s *MemorySlotStore) SetClock(fn func() time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nowFn = fn
+}
+
+// SetDayCapacity explicitly configures the persisted slot capacity for a UTC day.
+func (s *MemorySlotStore) SetDayCapacity(day string, capacity int) error {
+	if !IsValidUTCDay(day) {
+		return errors.New("aijudge: invalid day")
 	}
+	if capacity < 0 {
+		return errors.New("aijudge: capacity must be non-negative")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.days[day]
+	if !ok {
+		d = &memDay{capacity: capacity}
+		s.days[day] = d
+		return nil
+	}
+	d.capacity = capacity
+	return nil
+}
+
+func (s *MemorySlotStore) nowLocked() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *MemorySlotStore) compactLocked(now time.Time) {
+	today := UTCDay(now)
+	windowDays := s.abuse.DomainWindowDays
+	if windowDays <= 0 {
+		windowDays = DefaultAbuseDomainWindowDays
+	}
+	retainDayCutoff := AddDays(today, -(windowDays + 1))
+	retainTimeCutoff := now.Add(-time.Duration(windowDays+1) * 24 * time.Hour)
+	releasedGraceCutoff := now.Add(-24 * time.Hour)
+
+	referencedDays := make(map[string]struct{}, len(s.days))
+	for id, r := range s.res {
+		switch r.status {
+		case SlotReleased:
+			if r.day < today || r.holdExpiresAt == nil || !r.holdExpiresAt.After(releasedGraceCutoff) {
+				delete(s.res, id)
+				continue
+			}
+		case SlotReserved:
+			if r.holdExpiresAt != nil && !r.holdExpiresAt.After(now) &&
+				(r.day < today || !r.holdExpiresAt.After(releasedGraceCutoff)) {
+				delete(s.res, id)
+				continue
+			}
+		case SlotConfirmed:
+			if r.day < retainDayCutoff && r.createdAt.Before(retainTimeCutoff) {
+				delete(s.res, id)
+				continue
+			}
+		}
+		referencedDays[r.day] = struct{}{}
+	}
+	for day := range s.days {
+		if day < retainDayCutoff {
+			if _, keep := referencedDays[day]; !keep {
+				delete(s.days, day)
+			}
+		}
+	}
+}
+
+func (s *MemorySlotStore) Reserve(_ context.Context, req SlotReservationRequest) (SlotReservation, error) {
 	if !IsValidUTCDay(req.Day) {
 		return SlotReservation{OK: false, Day: req.Day, Error: "invalid day"}, nil
-	}
-	if req.Day < UTCDay(now) {
-		return SlotReservation{OK: false, Day: req.Day, Error: "that day has passed"}, nil
 	}
 	holdTTL := req.HoldTTL
 	if holdTTL <= 0 {
@@ -344,6 +411,18 @@ func (s *MemorySlotStore) Reserve(_ context.Context, req SlotReservationRequest)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	now := req.Now
+	if now.IsZero() {
+		now = s.nowLocked()
+	} else {
+		now = now.UTC()
+	}
+	s.compactLocked(now)
+
+	if req.Day < UTCDay(now) {
+		return SlotReservation{OK: false, Day: req.Day, Error: "that day has passed"}, nil
+	}
 
 	d, ok := s.days[req.Day]
 	if !ok {
@@ -354,8 +433,8 @@ func (s *MemorySlotStore) Reserve(_ context.Context, req SlotReservationRequest)
 		return SlotReservation{OK: false, Day: req.Day, Error: "that day is finalized"}, nil
 	}
 	capVal := d.capacity
-	if s.slotsPerDay > capVal {
-		capVal = s.slotsPerDay
+	if capVal < 0 {
+		capVal = 0
 	}
 
 	var prior []PriorReservation
@@ -395,7 +474,7 @@ func (s *MemorySlotStore) Reserve(_ context.Context, req SlotReservationRequest)
 		itemID:        req.ItemID,
 		day:           req.Day,
 		status:        SlotReserved,
-		holdExpiresAt: &holdExp,
+		holdExpiresAt: cloneTime(&holdExp),
 		createdAt:     now,
 	}
 	return SlotReservation{
@@ -403,16 +482,19 @@ func (s *MemorySlotStore) Reserve(_ context.Context, req SlotReservationRequest)
 		ID:            id,
 		Day:           req.Day,
 		Status:        SlotReserved,
-		HoldExpiresAt: &holdExp,
+		HoldExpiresAt: cloneTime(&holdExp),
 	}, nil
 }
 
 func (s *MemorySlotStore) Confirm(_ context.Context, reservationID string, now time.Time) error {
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if now.IsZero() {
+		now = s.nowLocked()
+	} else {
+		now = now.UTC()
+	}
 
 	r, ok := s.res[reservationID]
 	if !ok {
@@ -425,21 +507,23 @@ func (s *MemorySlotStore) Confirm(_ context.Context, reservationID string, now t
 	if d != nil && d.finalizedAt != nil {
 		return errors.New("aijudge: day already finalized")
 	}
-	holdLive := r.status == SlotReserved && r.holdExpiresAt != nil && r.holdExpiresAt.After(now)
-	if !holdLive {
-		capVal := s.slotsPerDay
-		if d != nil && d.capacity > capVal {
-			capVal = d.capacity
+	capVal := s.slotsPerDay
+	if d != nil {
+		capVal = d.capacity
+		if capVal < 0 {
+			capVal = 0
 		}
-		taken := 0
-		for _, other := range s.res {
-			if other.id != r.id && other.day == r.day && other.holdsSlot(now) {
-				taken++
-			}
+	}
+	// Always verify remaining capacity against other active reservations so
+	// delayed or contending confirmations can never oversell inventory.
+	taken := 0
+	for _, other := range s.res {
+		if other.id != r.id && other.day == r.day && other.holdsSlot(now) {
+			taken++
 		}
-		if taken >= capVal {
-			return errors.New("aijudge: slot lost after hold expiry")
-		}
+	}
+	if taken >= capVal {
+		return errors.New("aijudge: slot lost after hold expiry")
 	}
 	r.status = SlotConfirmed
 	r.holdExpiresAt = nil
@@ -447,11 +531,14 @@ func (s *MemorySlotStore) Confirm(_ context.Context, reservationID string, now t
 }
 
 func (s *MemorySlotStore) ReleaseExpired(_ context.Context, now time.Time) (int64, error) {
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if now.IsZero() {
+		now = s.nowLocked()
+	} else {
+		now = now.UTC()
+	}
 
 	var released int64
 	for _, r := range s.res {
@@ -460,6 +547,7 @@ func (s *MemorySlotStore) ReleaseExpired(_ context.Context, now time.Time) (int6
 			released++
 		}
 	}
+	s.compactLocked(now)
 	return released, nil
 }
 
@@ -467,12 +555,14 @@ func (s *MemorySlotStore) FinalizeDay(_ context.Context, day string, now time.Ti
 	if !IsValidUTCDay(day) {
 		return errors.New("aijudge: invalid day")
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	t := now.UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if now.IsZero() {
+		now = s.nowLocked()
+	} else {
+		now = now.UTC()
+	}
+	t := now.UTC()
 	d, ok := s.days[day]
 	if !ok {
 		d = &memDay{capacity: s.slotsPerDay}
@@ -483,19 +573,23 @@ func (s *MemorySlotStore) FinalizeDay(_ context.Context, day string, now time.Ti
 }
 
 func (s *MemorySlotStore) Availability(_ context.Context, days []string, now time.Time) ([]DayAvailability, error) {
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if now.IsZero() {
+		now = s.nowLocked()
+	} else {
+		now = now.UTC()
+	}
 
 	out := make([]DayAvailability, 0, len(days))
 	for _, day := range days {
 		capVal := s.slotsPerDay
 		finalized := false
 		if d, ok := s.days[day]; ok {
-			if d.capacity > capVal {
-				capVal = d.capacity
+			capVal = d.capacity
+			if capVal < 0 {
+				capVal = 0
 			}
 			finalized = d.finalizedAt != nil
 		}
@@ -550,6 +644,8 @@ type PostgresSlotStore struct {
 	db          *sql.DB
 	slotsPerDay int
 	abuse       AbusePolicy
+	clockMu     sync.RWMutex
+	nowFn       func() time.Time
 }
 
 // NewPostgresSlotStore constructs a PostgresSlotStore backed by db.
@@ -562,6 +658,23 @@ func NewPostgresSlotStore(db *sql.DB, slotsPerDay int, abuse AbusePolicy) *Postg
 		slotsPerDay: slotsPerDay,
 		abuse:       abuse,
 	}
+}
+
+// SetClock overrides the clock used when methods receive a zero time.Time.
+func (s *PostgresSlotStore) SetClock(fn func() time.Time) {
+	s.clockMu.Lock()
+	defer s.clockMu.Unlock()
+	s.nowFn = fn
+}
+
+func (s *PostgresSlotStore) now() time.Time {
+	s.clockMu.RLock()
+	fn := s.nowFn
+	s.clockMu.RUnlock()
+	if fn != nil {
+		return fn().UTC()
+	}
+	return time.Now().UTC()
 }
 
 func (s *PostgresSlotStore) lockDay(ctx context.Context, tx *sql.Tx, day string) (capacity int, finalized bool, err error) {
@@ -577,8 +690,8 @@ func (s *PostgresSlotStore) lockDay(ctx context.Context, tx *sql.Tx, day string)
 	`, day).Scan(&capVal, &finAt); err != nil {
 		return 0, false, err
 	}
-	if s.slotsPerDay > capVal {
-		capVal = s.slotsPerDay
+	if capVal < 0 {
+		capVal = 0
 	}
 	return capVal, finAt.Valid, nil
 }
@@ -646,6 +759,10 @@ func (s *PostgresSlotStore) Reserve(ctx context.Context, req SlotReservationRequ
 			}
 			prior = append(prior, p)
 		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return SlotReservation{}, err
+		}
 		if err := rows.Close(); err != nil {
 			return SlotReservation{}, err
 		}
@@ -686,9 +803,6 @@ func (s *PostgresSlotStore) Reserve(ctx context.Context, req SlotReservationRequ
 }
 
 func (s *PostgresSlotStore) Confirm(ctx context.Context, reservationID string, now time.Time) error {
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -713,19 +827,28 @@ func (s *PostgresSlotStore) Confirm(ctx context.Context, reservationID string, n
 	if finalized {
 		return errors.New("aijudge: day already finalized")
 	}
-	holdLive := status == string(SlotReserved) && holdExp.Valid && holdExp.Time.After(now)
-	if !holdLive {
-		var taken int
-		if err := tx.QueryRowContext(ctx, `
-			SELECT count(*)::int FROM ai_judge_slot_reservations
-			WHERE day = $1::date AND id <> $2 AND (status = 'confirmed' OR (status = 'reserved' AND hold_expires_at > $3))
-		`, day, reservationID, now).Scan(&taken); err != nil {
-			return err
-		}
-		if taken >= capacity {
-			return errors.New("aijudge: slot lost after hold expiry")
-		}
+
+	// Evaluate the effective clock after acquiring row locks so contention or
+	// connection delays cannot use a stale pre-lock timestamp.
+	if now.IsZero() {
+		now = s.now()
+	} else {
+		now = now.UTC()
 	}
+
+	// Always verify remaining capacity against other active reservations before
+	// promoting any non-confirmed reservation to confirmed.
+	var taken int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT count(*)::int FROM ai_judge_slot_reservations
+		WHERE day = $1::date AND id <> $2 AND (status = 'confirmed' OR (status = 'reserved' AND hold_expires_at > $3))
+	`, day, reservationID, now).Scan(&taken); err != nil {
+		return err
+	}
+	if taken >= capacity {
+		return errors.New("aijudge: slot lost after hold expiry")
+	}
+
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE ai_judge_slot_reservations
 		SET status = 'confirmed', hold_expires_at = NULL, updated_at = $1
@@ -767,30 +890,67 @@ func (s *PostgresSlotStore) FinalizeDay(ctx context.Context, day string, now tim
 }
 
 func (s *PostgresSlotStore) Availability(ctx context.Context, days []string, now time.Time) ([]DayAvailability, error) {
+	if len(days) == 0 {
+		return []DayAvailability{}, nil
+	}
+	for _, day := range days {
+		if !IsValidUTCDay(day) {
+			return nil, fmt.Errorf("aijudge: invalid day %q", day)
+		}
+	}
 	if now.IsZero() {
-		now = time.Now().UTC()
+		now = s.now()
+	} else {
+		now = now.UTC()
+	}
+
+	args := make([]any, 0, 2+len(days))
+	args = append(args, s.slotsPerDay, now)
+	var valuesBuf strings.Builder
+	for i, day := range days {
+		if i > 0 {
+			valuesBuf.WriteString(", ")
+		}
+		fmt.Fprintf(&valuesBuf, "($%d::text, %d)", i+3, i+1)
+		args = append(args, day)
+	}
+
+	query := fmt.Sprintf(`
+		WITH requested(day_str, ord) AS (
+			VALUES %s
+		)
+		SELECT
+			r.day_str,
+			COALESCE(d.slot_capacity, $1)::int AS slot_capacity,
+			d.finalized_at,
+			COALESCE(c.taken, 0)::int AS taken
+		FROM requested r
+		LEFT JOIN ai_judge_days d ON d.day = r.day_str::date
+		LEFT JOIN (
+			SELECT to_char(day, 'YYYY-MM-DD') AS day_str, count(*)::int AS taken
+			FROM ai_judge_slot_reservations
+			WHERE day IN (SELECT day_str::date FROM requested)
+			  AND (status = 'confirmed' OR (status = 'reserved' AND hold_expires_at > $2))
+			GROUP BY day
+		) c ON c.day_str = r.day_str
+		ORDER BY r.ord
+	`, valuesBuf.String())
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
 	}
 	out := make([]DayAvailability, 0, len(days))
-	for _, day := range days {
-		var capVal int
+	for rows.Next() {
+		var day string
+		var capVal, taken int
 		var finAt sql.NullTime
-		err := s.db.QueryRowContext(ctx, `
-			SELECT slot_capacity, finalized_at FROM ai_judge_days WHERE day = $1::date
-		`, day).Scan(&capVal, &finAt)
-		if errors.Is(err, sql.ErrNoRows) {
-			capVal = s.slotsPerDay
-		} else if err != nil {
+		if err := rows.Scan(&day, &capVal, &finAt, &taken); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
-		if s.slotsPerDay > capVal {
-			capVal = s.slotsPerDay
-		}
-		var taken int
-		if err := s.db.QueryRowContext(ctx, `
-			SELECT count(*)::int FROM ai_judge_slot_reservations
-			WHERE day = $1::date AND (status = 'confirmed' OR (status = 'reserved' AND hold_expires_at > $2))
-		`, day, now).Scan(&taken); err != nil {
-			return nil, err
+		if capVal < 0 {
+			capVal = 0
 		}
 		left := capVal - taken
 		if left < 0 || finAt.Valid {
@@ -803,6 +963,13 @@ func (s *PostgresSlotStore) Availability(ctx context.Context, days []string, now
 			Left:      left,
 			Finalized: finAt.Valid,
 		})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -27,6 +28,8 @@ const (
 	DefaultBudgetInputTokens = 14000
 	// DefaultBudgetMaxOutputTokens is the max completion token cap per judge call.
 	DefaultBudgetMaxOutputTokens = 1000
+	// DefaultBudgetTokensPerImage is the worst-case input token estimate per multimodal image.
+	DefaultBudgetTokensPerImage = 1600
 )
 
 // CriterionDef defines a single weighted rubric criterion.
@@ -86,7 +89,9 @@ func ResolvePanel(raw string) ([]JudgeSpec, error) {
 	keys := make(map[string]bool, len(panel))
 	families := make(map[string]bool, len(panel))
 	for _, j := range panel {
-		if strings.TrimSpace(j.Key) == "" || strings.TrimSpace(j.Model) == "" || j.InPerM <= 0 || j.OutPerM <= 0 {
+		if strings.TrimSpace(j.Key) == "" || strings.TrimSpace(j.Model) == "" ||
+			math.IsNaN(j.InPerM) || math.IsInf(j.InPerM, 0) || j.InPerM <= 0 ||
+			math.IsNaN(j.OutPerM) || math.IsInf(j.OutPerM, 0) || j.OutPerM <= 0 {
 			return nil, errors.New("aijudge: invalid judge spec in panel")
 		}
 		keys[j.Key] = true
@@ -96,6 +101,49 @@ func ResolvePanel(raw string) ([]JudgeSpec, error) {
 		return nil, errors.New("aijudge: configure four distinct judge keys and provider families")
 	}
 	return panel, nil
+}
+
+// CallBudget defines worst-case token budgets shared between generation caps
+// and spend reservations.
+type CallBudget struct {
+	InputTokens     int
+	MaxOutputTokens int
+	TokensPerImage  int
+}
+
+func (b CallBudget) normalized() CallBudget {
+	if b.InputTokens <= 0 {
+		b.InputTokens = DefaultBudgetInputTokens
+	}
+	if b.MaxOutputTokens <= 0 {
+		b.MaxOutputTokens = DefaultBudgetMaxOutputTokens
+	}
+	if b.TokensPerImage <= 0 {
+		b.TokensPerImage = DefaultBudgetTokensPerImage
+	}
+	return b
+}
+
+// MaxCallCost computes the worst-case USD reservation for spec given this
+// budget and the number of non-empty multimodal images attached to the call.
+func (b CallBudget) MaxCallCost(spec JudgeSpec, imageCount int) (float64, error) {
+	if imageCount < 0 {
+		return 0, errors.New("aijudge: negative image count")
+	}
+	if math.IsNaN(spec.InPerM) || math.IsInf(spec.InPerM, 0) || spec.InPerM <= 0 ||
+		math.IsNaN(spec.OutPerM) || math.IsInf(spec.OutPerM, 0) || spec.OutPerM <= 0 {
+		return 0, fmt.Errorf("aijudge: invalid token pricing for judge %q", spec.Key)
+	}
+	nb := b.normalized()
+	inTokens := nb.InputTokens + imageCount*nb.TokensPerImage
+	if inTokens <= 0 || nb.MaxOutputTokens <= 0 {
+		return 0, errors.New("aijudge: invalid token budget")
+	}
+	cost := MaxCallCostWithBudget(spec, inTokens, nb.MaxOutputTokens)
+	if math.IsNaN(cost) || math.IsInf(cost, 0) || cost <= 0 {
+		return 0, fmt.Errorf("aijudge: invalid reservation estimate for judge %q", spec.Key)
+	}
+	return cost, nil
 }
 
 // MaxCallCost returns the worst-case USD cost reservation for a single judge call.
@@ -221,6 +269,7 @@ type CaptureData struct {
 	Perf        PerfMetrics        `json:"perf"`
 	Axe         AxeSummary         `json:"axe"`
 	Measured    map[string]float64 `json:"measured"`
+	Estimated   map[string]float64 `json:"estimated,omitempty"`
 	Injection   InjectionPrepass   `json:"injection"`
 	CapturedAt  string             `json:"capturedAt"`
 }
@@ -236,11 +285,12 @@ type JudgeCallInput struct {
 
 // JudgeCallResult is the output and usage telemetry from a single judge call.
 type JudgeCallResult struct {
-	Model     string
-	Output    JudgeOutput
-	InTokens  int
-	OutTokens int
-	CostUSD   float64
+	Model       string
+	Output      JudgeOutput
+	InTokens    int
+	OutTokens   int
+	CostUSD     float64
+	CostUnknown bool
 }
 
 // JudgeClient evaluates a Subject using a single JudgeSpec.
